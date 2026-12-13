@@ -15,7 +15,23 @@ Automatic, unofficial repackaging of **Anthropic's official Claude Desktop for L
 
 Get the latest packages from the **[Releases page](../../releases/latest)**.
 
-### RPM (Fedora, RHEL, openSUSE)
+### dnf repository (Fedora, RHEL, CentOS Stream, AlmaLinux, Rocky): recommended
+
+```bash
+sudo curl -fsSLo /etc/yum.repos.d/claude-desktop-unofficial.repo https://rekik-ahmed88.github.io/Unofficial-Claude-Desktop-Linux/claude-desktop-unofficial.repo
+sudo dnf install claude-desktop
+```
+
+dnf asks once to accept the signing key (`8F9A 430B EC06 07A1 1132  C0CB 0D92 601B 2B36 7CD0`).
+New versions then arrive with your regular `sudo dnf upgrade`. Both the packages and the
+repository metadata are signed.
+
+The repository holds only the newest version. Older RPMs stay on the Releases page.
+
+### RPM file (openSUSE, or without the repository)
+
+openSUSE's zypper can't use the dnf repository above: the packages are stored on GitHub
+Releases, and zypper doesn't follow the links to them. Install the file directly instead.
 
 RPMs are signed (Fedora 43+ refuses unsigned packages). Import the key once:
 
@@ -78,6 +94,9 @@ scripts/fetch-deb.sh ──► scripts/build-rpm.sh ──► scripts/sign-rpm.s
                     └──► scripts/build-appimage.sh
    ▼
 GitHub Release v<ver>: RPMs, AppImages (+ .zsync), SHA256SUMS, RPM public key
+   ▼
+scripts/build-repo.sh ──► GitHub Pages: signed dnf metadata whose package
+                          links point at the release assets (xml:base)
 ```
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs **every 4 hours**.
@@ -88,6 +107,9 @@ release with that tag yet, it does the following:
 2. Installs each RPM in a clean Fedora container as a release gate, and in openSUSE
    Tumbleweed as an informational check.
 3. Publishes a release named after the upstream version (for example `v19.9903.1`).
+4. Runs [`pages.yml`](.github/workflows/pages.yml), which re-indexes the release's RPMs,
+   signs the metadata, deploys it to GitHub Pages, and then runs `dnf install claude-desktop`
+   from the live repository in Fedora.
 
 The scheduled job also re-enables itself, so GitHub does not switch it off after 60
 days without commits.
@@ -111,6 +133,7 @@ own key.
 
 | Task | How |
 |---|---|
+| Republish the dnf repository | **Actions → Publish dnf repository → Run workflow** |
 | Force a build now | **Actions → Build and release → Run workflow** |
 | Rebuild an existing version | Run workflow with **force** checked (assets are replaced) |
 | Packaging-only fix | Run workflow with **force** and a higher **rpm_release** |

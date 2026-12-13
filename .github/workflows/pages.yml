@@ -1,0 +1,123 @@
+name: Publish dnf repository
+
+# Publishes signed dnf repository metadata for the latest release to GitHub
+# Pages. Called by "Build and release" after every new release; can also be
+# run by hand (e.g. after enabling Pages).
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pages.yml
+      - scripts/build-repo.sh
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build repository metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      site_url: ${{ steps.pages.outputs.base_url }}
+      repomd_sha256: ${{ steps.site.outputs.repomd_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that GitHub Pages is enabled
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Install createrepo_c
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq createrepo-c
+
+      # Index the exact files users download, so the checksums always match.
+      - name: Download the RPMs of the latest release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*.rpm' --dir rpms
+          ls -la rpms
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and sign repository
+        id: site
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RPM_SIGNING_KEY" ]; then
+            echo "::error::The RPM_SIGNING_KEY secret is not set. See README.md (Maintaining)."
+            exit 1
+          fi
+          scripts/build-repo.sh "$VERSION" rpms site
+          echo "repomd_sha256=$(sha256sum site/rpm/repodata/repomd.xml | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  test:
+    name: Install from the live repository (${{ matrix.image }})
+    needs: [build, deploy]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: fedora:latest
+            required: true
+          - image: almalinux:9
+            required: false
+    continue-on-error: ${{ !matrix.required }}
+    env:
+      SITE_URL: ${{ needs.build.outputs.site_url }}
+      VERSION: ${{ needs.build.outputs.version }}
+      REPOMD_SHA256: ${{ needs.build.outputs.repomd_sha256 }}
+    steps:
+      - name: Wait for Pages to serve the new metadata
+        run: |
+          site="${SITE_URL%/}"
+          for _ in $(seq 1 30); do
+            got="$(curl -fsSL "$site/rpm/repodata/repomd.xml" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+            if [ "$got" = "$REPOMD_SHA256" ]; then echo "Pages is serving the new metadata"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::Pages did not serve the new repomd.xml within 5 minutes"
+          exit 1
+
+      - name: dnf install claude-desktop
+        run: |
+          docker run --rm -e SITE_URL="${SITE_URL%/}" -e VERSION "${{ matrix.image }}" bash -euo pipefail -c '
+            curl -fsSLo /etc/yum.repos.d/claude-desktop-unofficial.repo "$SITE_URL/claude-desktop-unofficial.repo"
+            dnf -y --setopt=skip_if_unavailable=False install claude-desktop
+            installed="$(rpm -q --qf "%{VERSION}" claude-desktop)"
+            echo "installed claude-desktop $installed"
+            test "$installed" = "$VERSION"
+          '

@@ -218,6 +218,15 @@ jobs:
 
           ### Install
 
+          **Fedora / RHEL-family: use the dnf repository** (updates arrive with \`dnf upgrade\`):
+
+          \`\`\`bash
+          sudo curl -fsSLo /etc/yum.repos.d/claude-desktop-unofficial.repo https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/claude-desktop-unofficial.repo
+          sudo dnf install claude-desktop
+          \`\`\`
+
+          Or download a file below:
+
           \`\`\`bash
           # RPM: import the signing key once, then install
           sudo rpm --import https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/keys/RPM-GPG-KEY-unofficial-claude-desktop.asc
@@ -258,3 +267,15 @@ jobs:
               --notes-file notes.md \
               --latest="$LATEST"
           fi
+
+  repo:
+    name: Update dnf repository
+    needs: [check, release]
+    # Only the newest upstream version goes into the repository.
+    if: needs.check.outputs.latest == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    secrets: inherit
