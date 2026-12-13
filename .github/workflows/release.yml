@@ -1,0 +1,260 @@
+name: Build and release
+
+on:
+  schedule:
+    # Every 4 hours. A new upstream version is released within ~4h.
+    - cron: "23 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream version to build (empty = latest)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and replace the assets even if the release already exists"
+        type: boolean
+        default: false
+      rpm_release:
+        description: "RPM release number (bump for packaging-only fixes)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check for a new upstream version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      build: ${{ steps.check.outputs.build }}
+      latest: ${{ steps.check.outputs.latest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub disables scheduled workflows after 60 days without repository
+      # activity. Re-enabling on every scheduled run keeps the watcher alive.
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable" || true
+
+      - name: Resolve version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          upstream="$(scripts/fetch-deb.sh latest)"
+          version="${INPUT_VERSION:-$upstream}"
+          echo "Upstream latest: $upstream, requested: $version"
+
+          build=true
+          if gh release view "v$version" >/dev/null 2>&1; then
+            if [ "${INPUT_FORCE:-false}" = "true" ]; then
+              echo "Release v$version exists; force rebuild requested."
+            else
+              echo "Release v$version already exists; nothing to do."
+              build=false
+            fi
+          fi
+          latest=false
+          [ "$version" = "$upstream" ] && latest=true
+
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Claude Desktop $version — build: $build" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      RPM_RELEASE: ${{ inputs.rpm_release || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm zsync
+
+      - name: Download and verify the official .deb
+        run: |
+          set -euo pipefail
+          deb="$(scripts/fetch-deb.sh download "${{ matrix.arch }}" "$VERSION" debs)"
+          echo "DEB=$deb" >> "$GITHUB_ENV"
+          mkdir -p dist meta
+          printf '%s  %s\n' "$(sha256sum "$deb" | cut -d' ' -f1)" "$(basename "$deb")" > "meta/source-${{ matrix.arch }}.sha256"
+
+      - name: Build RPM
+        run: scripts/build-rpm.sh "$DEB" dist
+
+      # Fedora 43+ (RPM 6) refuses unsigned packages, so every RPM is signed.
+      - name: Sign RPM
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+        run: |
+          if [ -z "$RPM_SIGNING_KEY" ]; then
+            echo "::error::The RPM_SIGNING_KEY secret is not set. See README.md (Maintaining)."
+            exit 1
+          fi
+          scripts/sign-rpm.sh dist/*.rpm
+
+      - name: Build AppImage
+        run: scripts/build-appimage.sh "$DEB" dist
+
+      - name: Test RPM on Fedora
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/keys:/keys:ro" fedora:latest bash -euo pipefail -c '
+            rpm --import /keys/RPM-GPG-KEY-unofficial-claude-desktop.asc
+            dnf -y -q install /dist/*.rpm
+            rpm -q claude-desktop
+            rpm -V claude-desktop
+            test "$(stat -c %a /usr/lib/claude-desktop/chrome-sandbox)" = 4755
+            missing="$(ldd /usr/lib/claude-desktop/claude-desktop | grep "not found" || true)"
+            if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
+            dnf -y -q remove claude-desktop
+            test ! -e /usr/lib/claude-desktop
+            echo "Fedora install/remove OK"
+          '
+
+      - name: Test RPM on openSUSE Tumbleweed
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/keys:/keys:ro" opensuse/tumbleweed bash -euo pipefail -c '
+            rpm --import /keys/RPM-GPG-KEY-unofficial-claude-desktop.asc
+            zypper -q --non-interactive install /dist/*.rpm
+            rpm -q claude-desktop
+            missing="$(ldd /usr/lib/claude-desktop/claude-desktop | grep "not found" || true)"
+            if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
+            echo "openSUSE install OK"
+          '
+
+      - name: Test AppImage
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          test -x squashfs-root/usr/lib/claude-desktop/claude-desktop
+          grep -q "^X-AppImage-Version=$VERSION$" squashfs-root/com.anthropic.Claude.desktop
+          echo "AppImage structure OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            dist/*
+            meta/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      LATEST: ${{ needs.check.outputs.latest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: keys
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          merge-multiple: true
+
+      - name: Checksums and notes
+        run: |
+          set -euo pipefail
+          cp keys/RPM-GPG-KEY-unofficial-claude-desktop.asc dist/
+          (cd dist && sha256sum -- *.rpm *.AppImage > SHA256SUMS)
+          cat dist/SHA256SUMS
+          tag="v$VERSION"
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          rpm_x86="$(cd dist && ls *.x86_64.rpm)"
+          rpm_arm="$(cd dist && ls *.aarch64.rpm)"
+          ai_x86="$(cd dist && ls *-x86_64.AppImage)"
+          ai_arm="$(cd dist && ls *-aarch64.AppImage)"
+          cat > notes.md <<EOF
+          Unofficial repackage of **Claude Desktop $VERSION** for Linux, converted automatically from Anthropic's official \`.deb\`.
+
+          > [!WARNING]
+          > This is **not** an official Anthropic release and is not supported by Anthropic. The application files are unchanged from the official package; only the packaging is different. Anthropic officially supports Debian/Ubuntu only: [install it from Anthropic's apt repository](https://code.claude.com/docs/en/desktop-linux) if you are on a Debian-based distribution.
+
+          ### Downloads
+
+          | Format | x86_64 | aarch64 |
+          |---|---|---|
+          | RPM (Fedora, RHEL 9+, openSUSE) | [\`$rpm_x86\`]($repo_url/releases/download/$tag/$rpm_x86) | [\`$rpm_arm\`]($repo_url/releases/download/$tag/$rpm_arm) |
+          | AppImage (any distro) | [\`$ai_x86\`]($repo_url/releases/download/$tag/$ai_x86) | [\`$ai_arm\`]($repo_url/releases/download/$tag/$ai_arm) |
+
+          ### Install
+
+          \`\`\`bash
+          # RPM: import the signing key once, then install
+          sudo rpm --import https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/keys/RPM-GPG-KEY-unofficial-claude-desktop.asc
+          sudo dnf install ./$rpm_x86        # Fedora / RHEL
+          sudo zypper install ./$rpm_x86     # openSUSE
+          # AppImage
+          chmod +x $ai_x86 && ./$ai_x86
+          \`\`\`
+
+          RPMs are signed with key \`8F9A 430B EC06 07A1 1132  C0CB 0D92 601B 2B36 7CD0\` ([public key]($repo_url/blob/main/keys/RPM-GPG-KEY-unofficial-claude-desktop.asc)).
+
+          ### Source packages (verified against Anthropic's signed apt repository)
+
+          \`\`\`
+          $(cat meta/source-*.sha256)
+          \`\`\`
+
+          ### SHA256 of the release files
+
+          \`\`\`
+          $(cat dist/SHA256SUMS)
+          \`\`\`
+          EOF
+
+      - name: Create or update release
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          files=(dist/*.rpm dist/*.AppImage dist/*.zsync dist/SHA256SUMS dist/RPM-GPG-KEY-unofficial-claude-desktop.asc)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Claude Desktop $VERSION (unofficial RPM & AppImage)" \
+              --notes-file notes.md \
+              --latest="$LATEST"
+          fi

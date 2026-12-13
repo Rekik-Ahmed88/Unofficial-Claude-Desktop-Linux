@@ -1,0 +1,8 @@
+dist/
+debs/
+meta/
+*.deb
+*.rpm
+*.AppImage
+*.zsync
+squashfs-root/

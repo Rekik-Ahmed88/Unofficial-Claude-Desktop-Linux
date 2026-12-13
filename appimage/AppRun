@@ -1,0 +1,87 @@
+#!/bin/sh
+# AppRun for the unofficial Claude Desktop AppImage.
+#
+# Environment:
+#   CLAUDE_APPIMAGE_SANDBOX=auto|on|off   Chromium sandbox handling (default: auto)
+#   CLAUDE_APPIMAGE_INTEGRATE=0           do not write the per-user desktop entry
+#                                         and claude:// URL handler
+
+HERE="$(dirname "$(readlink -f "$0")")"
+BIN="$HERE/usr/lib/claude-desktop/claude-desktop"
+
+# --- Chromium sandbox ---------------------------------------------------------
+# An AppImage is mounted nosuid, so the setuid chrome-sandbox helper can never
+# work from inside it. Chromium then needs unprivileged user namespaces. When
+# the kernel or AppArmor forbids them (e.g. Ubuntu 24.04+ by default), the app
+# would refuse to start, so fall back to --no-sandbox and say so.
+userns_available() {
+  [ "$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)" = 1 ] || return 1
+  [ "$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 1)" != 0 ] || return 1
+  [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 0 ] || return 1
+  if command -v unshare >/dev/null 2>&1; then
+    unshare --user --map-root-user true >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+SANDBOX_ARGS=""
+case "${CLAUDE_APPIMAGE_SANDBOX:-auto}" in
+  off) SANDBOX_ARGS="--no-sandbox" ;;
+  on)  ;;
+  *)
+    if ! userns_available; then
+      SANDBOX_ARGS="--no-sandbox"
+      echo "claude-desktop AppImage: unprivileged user namespaces are unavailable;" \
+           "starting without the Chromium sandbox. Install the .deb/.rpm for a sandboxed app." >&2
+    fi
+    ;;
+esac
+
+# --- Desktop integration ------------------------------------------------------
+# Sign-in finishes in the browser and returns via a claude:// link, which only
+# works if something handles that scheme. Write a per-user desktop entry that
+# points at this AppImage and claim the scheme if nothing else has it.
+integrate() {
+  [ -n "$APPIMAGE" ] && [ -f "$APPIMAGE" ] || return 0
+  data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  apps="$data/applications"
+  icon_dir="$data/icons/hicolor/256x256/apps"
+  desktop_id="claude-desktop-appimage.desktop"
+  desktop="$apps/$desktop_id"
+  mkdir -p "$apps" "$icon_dir" 2>/dev/null || return 0
+  cp -f "$HERE/claude-desktop.png" "$icon_dir/claude-desktop-appimage.png" 2>/dev/null || true
+
+  # Desktop Entry spec: inside a quoted Exec argument, " ` $ \ are escaped
+  # with a backslash, and the string-level escaping doubles every backslash.
+  quoted=$(printf '%s' "$APPIMAGE" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g')
+  tmp="$desktop.tmp.$$"
+  QEXE="$quoted" awk '
+    index($0, "Exec=claude-desktop") == 1 {
+      $0 = "Exec=\"" ENVIRON["QEXE"] "\"" substr($0, length("Exec=claude-desktop") + 1)
+    }
+    /^Icon=/          { $0 = "Icon=claude-desktop-appimage" }
+    /^Name=Claude$/   { $0 = "Name=Claude (AppImage)" }
+    /^X-AppImage-/    { next }
+    { print }
+  ' "$HERE/com.anthropic.Claude.desktop" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  if cmp -s "$tmp" "$desktop"; then
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$desktop"
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$apps" 2>/dev/null
+  fi
+
+  if command -v xdg-mime >/dev/null 2>&1; then
+    current="$(xdg-mime query default x-scheme-handler/claude 2>/dev/null)"
+    if [ -z "$current" ] || [ "$current" = "$desktop_id" ]; then
+      [ "$current" = "$desktop_id" ] || xdg-mime default "$desktop_id" x-scheme-handler/claude 2>/dev/null
+    fi
+  fi
+}
+
+if [ "${CLAUDE_APPIMAGE_INTEGRATE:-1}" != 0 ]; then
+  integrate || true
+fi
+
+# shellcheck disable=SC2086 # SANDBOX_ARGS is empty or a single flag
+exec "$BIN" $SANDBOX_ARGS "$@"
